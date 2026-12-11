@@ -248,10 +248,36 @@ HOME="$FAKE_HOME" "$REPO_DIR/install.sh" >/dev/null
 [[ -r "$FAKE_HOME/.local/lib/oma-use/oma-use-hypr.sh" ]] || { echo "FAIL: lib not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-pointer.py" ]] || { echo "FAIL: bg pointer helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
-[[ -r "$FAKE_HOME/.agents/skills/oma-use/SKILL.md" ]] || { echo "FAIL: skill not installed" >&2; exit 1; }
-[[ -L "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link missing" >&2; exit 1; }
-[[ -L "$FAKE_HOME/.codex/skills/oma-use" ]] || { echo "FAIL: codex skill link missing" >&2; exit 1; }
+# FORK PATCH: 1 — the default install is CLI + libs only; it must not touch skill dirs.
+[[ ! -e "$FAKE_HOME/.agents/skills/oma-use" ]] || { echo "FAIL: default install created the skill dir" >&2; exit 1; }
+[[ ! -e "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: default install linked the claude skill" >&2; exit 1; }
+[[ ! -e "$FAKE_HOME/.codex/skills/oma-use" ]] || { echo "FAIL: default install linked the codex skill" >&2; exit 1; }
 HOME="$FAKE_HOME" "$FAKE_HOME/.local/bin/oma-use" version | grep -q '^oma-use '
+(( ++PASS ))
+
+# FORK PATCH: 1 — --no-skills behaves exactly like the default.
+FAKE_HOME_NOSKILL="$TMP/home-noskills"
+mkdir -p "$FAKE_HOME_NOSKILL/.claude/skills"
+HOME="$FAKE_HOME_NOSKILL" "$REPO_DIR/install.sh" --no-skills >/dev/null
+[[ ! -e "$FAKE_HOME_NOSKILL/.agents/skills/oma-use" ]] || { echo "FAIL: --no-skills installed the skill" >&2; exit 1; }
+[[ ! -e "$FAKE_HOME_NOSKILL/.claude/skills/oma-use" ]] || { echo "FAIL: --no-skills linked the skill" >&2; exit 1; }
+(( ++PASS ))
+
+# FORK PATCH: 1 — --install-skills installs the skill and links it into harness dirs.
+FAKE_HOME_SKILL="$TMP/home-skills"
+mkdir -p "$FAKE_HOME_SKILL/.claude/skills" "$FAKE_HOME_SKILL/.codex/skills"
+HOME="$FAKE_HOME_SKILL" "$REPO_DIR/install.sh" --install-skills >/dev/null
+[[ -r "$FAKE_HOME_SKILL/.agents/skills/oma-use/SKILL.md" ]] || { echo "FAIL: skill not installed with --install-skills" >&2; exit 1; }
+[[ -L "$FAKE_HOME_SKILL/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link missing" >&2; exit 1; }
+[[ -L "$FAKE_HOME_SKILL/.codex/skills/oma-use" ]] || { echo "FAIL: codex skill link missing" >&2; exit 1; }
+(( ++PASS ))
+
+# FORK PATCH: 1 — unknown flags are rejected and --help documents the new flags.
+if HOME="$FAKE_HOME" "$REPO_DIR/install.sh" --bogus-flag >/dev/null 2>&1; then
+  echo "FAIL: unknown install flag was accepted" >&2; exit 1
+fi
+(( ++PASS ))
+HOME="$FAKE_HOME" "$REPO_DIR/install.sh" --help 2>&1 | grep -q -- '--install-skills' || { echo "FAIL: --help does not mention --install-skills" >&2; exit 1; }
 (( ++PASS ))
 
 HOME="$FAKE_HOME" "$REPO_DIR/uninstall.sh" >/dev/null
