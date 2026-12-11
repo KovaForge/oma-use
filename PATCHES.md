@@ -8,7 +8,7 @@ Check this list against the branch: `git log --no-merges upstream/main..fork/mai
 |---|---|---|---|---|---|
 | 1 | `install.sh` | The installer always created `~/.agents/skills/oma-use` and symlinked it into every agent-harness skill dir it found (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/opencode`) without asking. | KovaForge installs the CLI only; a shared host must not have unrelated tools' config rewritten by a dependency installer. | `30bbb82` | Proposed upstream (opt-in skills) |
 | 2 | `bin/oma-use-bg`, `lib/oma-use-ocr.py` | Targeting was AT-SPI2 only (`--name`/`--ref`). GPUI apps (ShareX Rust) expose no accessibility tree, so there was no way to find or click a visible label. | ShareX Rust UI testing on this host. | `c778357` | Proposed upstream (new feature) |
-| 3 | `bin/oma-use-bg`, `lib/oma-use-bg-hyprland.sh`, `lib/oma-use-a11y.py`, `install.sh` | The hidden display was hard-wired to `sway` (`WLR_BACKENDS=headless`); on a Hyprland-only host a second compositor had to be installed and kept alive. `oma-use bg stop` also aborted on the first unit that was not loaded, leaving the compositor running. | Test ShareX Rust on the Hyprland-only Omarchy host; a clean stop must really stop. | `PENDING` | Proposed upstream (new feature) |
+| 3 | `bin/oma-use-bg`, `lib/oma-use-bg-hyprland.sh`, `lib/oma-use-a11y.py`, `install.sh` | The hidden display was hard-wired to `sway` (`WLR_BACKENDS=headless`); on a Hyprland-only host a second compositor had to be installed and kept alive. `oma-use bg stop` also aborted on the first unit that was not loaded, leaving the compositor running. | Test ShareX Rust on the Hyprland-only Omarchy host; a clean stop must really stop. | `58672c8` | Proposed upstream (new feature) |
 
 ## Details
 
@@ -24,7 +24,7 @@ Check this list against the branch: `git log --no-merges upstream/main..fork/mai
 - **Tests:** `test/run.sh` section 7 — TSV parser and phrase matcher unit tests plus a synthetic PNG end-to-end OCR run. Live-verified on ShareX Rust 22.4 Dev (`click --ocr 'Settings'` → `wait --ocr 'General'`).
 - **Watch on next upgrade:** new file `lib/oma-use-ocr.py` (no upstream file surgery beyond `# FORK PATCH: 2` markers in `bin/oma-use-bg`).
 
-### 3. Optional headless Hyprland backend + isolated portal (`PENDING`)
+### 3. Optional headless Hyprland backend + isolated portal (`58672c8`)
 - **Before:** `oma-use bg start` always launched `sway` with `WLR_BACKENDS=headless`. `oma-use bg stop` stopped the systemd units in one batch; `systemctl stop a b c` aborts the whole batch when one unit is not loaded, so a stopped display could leave `sway` and the launched apps running.
 - **Now:** `oma-use bg start --compositor sway|hyprland` (default stays `sway`). The Hyprland backend boots a **second, isolated** Hyprland 0.57.2 instance:
   - own user + mount namespace (`unshare --user --map-root-user --mount --propagation private`) with `/dev/input` masked by a tmpfs, so it can never take the physical keyboard/mouse;
