@@ -59,6 +59,10 @@ oma-use bg shot --som --out /tmp/som.png       # screenshot with numbered emeral
 oma-use bg shot --grid 200 --out /tmp/grid.png # crisp pixel coordinate ruler overlay (PIL or stock magick)
 oma-use bg click --ref 4                       # click element [4] directly from tree / --som
 oma-use bg click --name "Get Omarchy"          # resolve & click by accessible name (optional --role button)
+# FORK PATCH: 2 — OCR targeting for apps with no AT-SPI2 tree (GPUI apps such as ShareX Rust)
+oma-use bg ocr "Recent Captures"               # find on-screen text by OCR (tesseract TSV)
+oma-use bg click --ocr "Recent Captures"       # click the centre of an OCR match (optional --index N)
+oma-use bg wait --ocr "ShareX" --timeout 10     # wait until a piece of text shows up on screen
 oma-use bg type --name "Search" --clear --enter "hyprland"
 
 # Live floating PiP preview of the hidden display (watch a background agent live!)

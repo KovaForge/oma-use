@@ -37,6 +37,19 @@ for candidate in \
   fi
 done
 
+# FORK PATCH: 2 — OCR helper: finds on-screen text (and its coordinates) in apps
+# that publish no AT-SPI2 accessibility tree (GPUI apps such as ShareX Rust).
+OCR_HELPER=""
+for candidate in \
+  "$OMA_USE_BIN_DIR/../lib/oma-use-ocr.py" \
+  "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-ocr.py" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/oma-use/oma-use-ocr.py"; do
+  if [[ -r $candidate ]]; then
+    OCR_HELPER="$candidate"
+    break
+  fi
+done
+
 # Optional --session <name> / -S <name> (anywhere before `--`) or OMA_USE_BG_SESSION
 BG_SESSION="${OMA_USE_BG_SESSION:-default}"
 _bg_args=()
@@ -109,10 +122,13 @@ Own Cursor, Keyboard & Semantic UI Targeting (NEVER touches user's live seat):
                                     Inspect live AT-SPI2 UI elements with refs [1..N] & screen coords
   read [--window QUERY] [--ocr] [--json]
                                     Read visible text from apps via AT-SPI2 (~40ms, optional --ocr fallback)
-  wait (--name Q | --title Q | --idle) [--role ROLE] [--timeout 10] [--json]
-                                    Wait deterministically until a UI element, window title, or frame settles
+  ocr [QUERY] [--window QUERY] [--psm N] [--min-conf N] [--json]
+                                    Find text on screen by OCR (works for apps without AT-SPI2, e.g. GPUI)
+  find-text QUERY                   Alias of 'ocr'
+  wait (--name Q | --ocr TEXT | --title Q | --idle) [--role ROLE] [--timeout 10] [--json]
+                                    Wait deterministically until a UI element, OCR text, window title, or frame settles
   move <x> <y>                      Move hidden display's own cursor
-  click <x> <y> | --ref N | --name QUERY [--role ROLE] [--button left|right|middle] [--double]
+  click <x> <y> | --ref N | --name QUERY [--role ROLE] | --ocr TEXT [--index N] [--button left|right|middle] [--double]
   scroll <notches> [x y]            Scroll (+down / -up) on hidden display's own pointer
   drag <x1> <y1> <x2> <y2> [--steps 12] [--button left]
   type [--ref N | --name QUERY] [--clear] [--enter] <text>
@@ -786,6 +802,37 @@ bg_run_a11y() {
     python3 "$A11Y_HELPER" "$@"
 }
 
+# FORK PATCH: 2 — capture the hidden display (or one window) into a PNG file.
+bg_capture_png() {
+  local out="$1" geom="${2:-}"
+  mkdir -p "$(dirname -- "$out")"
+  if [[ -n $geom ]]; then
+    XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -g "$geom" "$out"
+  else
+    XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
+      grim -o "${BG_OUTPUT_NAME:-HEADLESS-1}" "$out"
+  fi
+}
+
+# FORK PATCH: 2 — OCR the hidden display and return the helper's JSON.
+bg_ocr_json() {
+  local query="${1:-}" win_q="${2:-}"
+  shift 2 || true
+  [[ -n $OCR_HELPER ]] || { echo "oma-use bg: missing oma-use-ocr.py" >&2; exit 1; }
+  local img geom="" cid
+  img=$(mktemp --suffix=.png -p "${TMPDIR:-/tmp}" oma-bg-ocr-XXXXXX)
+  if [[ -n $win_q ]]; then
+    cid=$(resolve_bg_con_id "$win_q")
+    geom=$(bg_windows_json | jq -r --argjson id "$cid" '.[] | select(.id == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
+  fi
+  bg_capture_png "$img" "$geom"
+  local out
+  out=$(XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
+    python3 "$OCR_HELPER" find --image "$img" --query "$query" --json "$@")
+  rm -f "$img"
+  printf '%s' "$out"
+}
+
 cmd_tree() {
   load_bg_env
   local win_q="" all=false json=false limit=120
@@ -811,10 +858,15 @@ cmd_tree() {
 cmd_click() {
   load_bg_env
   local x="" y="" button="left" dbl=false ref="" name="" role="" win_q="" fresh=false
+  local ocr_query="" ocr_index=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --button) button="${2:-left}"; shift 2 ;;
       --double) dbl=true; shift ;;
+      --ocr)    ocr_query="${2:-}"; shift 2 ;;
+      --ocr=*)  ocr_query="${1#*=}"; shift ;;
+      --index)  ocr_index="${2:-0}"; shift 2 ;;
+      --index=*) ocr_index="${1#*=}"; shift ;;
       --ref)    ref="${2:-}"; shift 2 ;;
       --ref=*)  ref="${1#*=}"; shift ;;
       --name)   name="${2:-}"; shift 2 ;;
@@ -824,13 +876,47 @@ cmd_click() {
       -w|--window) win_q="${2:-}"; shift 2 ;;
       --fresh)  fresh=true; shift ;;
       -h|--help)
-        echo "Usage: oma-use bg click (<x> <y> | --ref N | --name QUERY [--role ROLE] [--window QUERY]) [--button left|right|middle] [--double]" >&2
+        echo "Usage: oma-use bg click (<x> <y> | --ref N | --name QUERY [--role ROLE] | --ocr TEXT [--index N]) [--window QUERY] [--button left|right|middle] [--double]" >&2
         exit 0 ;;
       *)
         if [[ -z $x ]]; then x="$1"; else y="$1"; fi
         shift ;;
     esac
   done
+
+  # FORK PATCH: 2 — OCR targeting: find the text on screen and click its centre.
+  if [[ -n $ocr_query ]]; then
+    local ores
+    ores=$(bg_ocr_json "$ocr_query" "$win_q")
+    local ocnt
+    ocnt=$(jq '.matches | length' <<<"$ores")
+    if [[ "$ocnt" == "0" || "$ocnt" == "null" ]]; then
+      echo "oma-use bg click: no OCR match for '$ocr_query'" >&2
+      exit 1
+    fi
+    if (( ocr_index < 0 || ocr_index >= ocnt )); then
+      echo "oma-use bg click: --index $ocr_index out of range ($ocnt matches)" >&2
+      exit 1
+    fi
+    local m cx cy mtext mtype iw ih w h
+    m=$(jq --argjson i "$ocr_index" '.matches[$i]' <<<"$ores")
+    cx=$(jq -r '.cx' <<<"$m")
+    cy=$(jq -r '.cy' <<<"$m")
+    mtext=$(jq -r '.text' <<<"$m")
+    mtype=$(jq -r '.match_type' <<<"$m")
+    # Screenshot pixels -> display coordinates (scale-aware).
+    iw=$(jq -r '.size[0] // 0' <<<"$ores")
+    ih=$(jq -r '.size[1] // 0' <<<"$ores")
+    read -r w h < <(bg_dims)
+    if [[ $iw -gt 0 && $ih -gt 0 && ($iw != $w || $ih != $h) ]]; then
+      x=$(( cx * w / iw ))
+      y=$(( cy * h / ih ))
+    else
+      x="$cx"
+      y="$cy"
+    fi
+    printf 'clicked OCR match [%d] %s "%s" at (%s, %s)\n' "$ocr_index" "$mtype" "$mtext" "$x" "$y"
+  fi
 
   if [[ -n $ref || -n $name || -n $role ]]; then
     local rargs=(resolve --refs-file "$BG_REFS_FILE" --swaysock "$BG_SWAYSOCK")
@@ -851,7 +937,7 @@ cmd_click() {
   fi
 
   [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ ]] || {
-    echo "Usage: oma-use bg click (<x> <y> | --ref N | --name QUERY) [--button left|right|middle] [--double]" >&2
+    echo "Usage: oma-use bg click (<x> <y> | --ref N | --name QUERY | --ocr TEXT [--index N]) [--button left|right|middle] [--double]" >&2
     exit 1
   }
   local w h
@@ -1223,11 +1309,52 @@ cmd_read() {
   return "$rc"
 }
 
+# FORK PATCH: 2 — OCR text targeting for apps that publish no AT-SPI2 tree (GPUI apps).
+cmd_ocr() {
+  load_bg_env
+  local query="" win_q="" json=false psm="" min_conf=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -w|--window) win_q="${2:-}"; shift 2 ;;
+      --query)   query="${2:-}"; shift 2 ;;
+      --query=*) query="${1#*=}"; shift ;;
+      --psm)     psm="${2:-}"; shift 2 ;;
+      --psm=*)   psm="${1#*=}"; shift ;;
+      --min-conf) min_conf="${2:-}"; shift 2 ;;
+      --min-conf=*) min_conf="${1#*=}"; shift ;;
+      -j|--json) json=true; shift ;;
+      -h|--help)
+        echo "Usage: oma-use bg ocr [QUERY] [--window QUERY] [--psm N] [--min-conf N] [--json]" >&2
+        exit 0 ;;
+      *) query="${query:+$query }$1"; shift ;;
+    esac
+  done
+  local args=()
+  [[ -n $psm ]] && args+=(--psm "$psm")
+  [[ -n $min_conf ]] && args+=(--min-conf "$min_conf")
+  local res
+  res=$(bg_ocr_json "$query" "$win_q" "${args[@]}")
+  if [[ $json == true ]]; then
+    printf '%s\n' "$res"
+    return 0
+  fi
+  local cnt
+  cnt=$(jq '.matches | length' <<<"$res")
+  if [[ "$cnt" == "0" || "$cnt" == "null" ]]; then
+    echo "(no OCR match for '${query}')"
+    return 1
+  fi
+  jq -r '.matches[] | "\(.text)\t(\(.cx), \(.cy))\tbox=\(.box[0]),\(.box[1]) \(.box[2])x\(.box[3])\tconf=\(.conf|floor)\t\(.match_type)"' <<<"$res"
+}
+
 cmd_wait() {
   load_bg_env
   local name="" role="" title="" win_q="" idle=false timeout=10 settle="0.35" json=false
+  local ocr_query=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --ocr)     ocr_query="${2:-}"; shift 2 ;;
+      --ocr=*)   ocr_query="${1#*=}"; shift ;;
       --name)    name="${2:-}"; shift 2 ;;
       --name=*)  name="${1#*=}"; shift ;;
       --role)    role="${2:-}"; shift 2 ;;
@@ -1246,6 +1373,25 @@ cmd_wait() {
       *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
   done
+
+  # FORK PATCH: 2 — wait until a piece of text shows up on screen (OCR).
+  if [[ -n $ocr_query ]]; then
+    local deadline_ocr hit=""
+    deadline_ocr=$(( $(date +%s) + timeout ))
+    while true; do
+      hit=$(bg_ocr_json "$ocr_query" "$win_q" | jq -c '.matches[0] // empty')
+      if [[ -n $hit ]]; then
+        if [[ $json == true ]]; then
+          printf '%s\n' "$hit"
+        else
+          jq -r '"matched OCR \"\(.text)\" at (\(.cx), \(.cy))"' <<<"$hit"
+        fi
+        return 0
+      fi
+      (( $(date +%s) >= deadline_ocr )) && { echo "oma-use bg wait: timed out after ${timeout}s waiting for OCR text '$ocr_query'" >&2; exit 1; }
+      sleep 0.3
+    done
+  fi
 
   if [[ -n $title ]]; then
     local deadline hit=""
@@ -1419,6 +1565,7 @@ case "$sub" in
   pmove|cursor-move) cmd_move "$@" ;;
   tree|a11y)         cmd_tree "$@" ;;
   read|text)         cmd_read "$@" ;;
+  ocr|find-text)     cmd_ocr "$@" ;;
   wait)              cmd_wait "$@" ;;
   click)             cmd_click "$@" ;;
   scroll)            cmd_scroll "$@" ;;

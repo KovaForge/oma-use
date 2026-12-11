@@ -309,4 +309,59 @@ if python3 -c "import PIL" 2>/dev/null; then
   fi
 fi
 
+echo "=== 7. FORK PATCH: 2 — OCR text targeting (TSV parser, matcher, end-to-end) ==="
+REPO_DIR="$REPO_DIR" python3 - <<'PYEOF'
+import importlib.util
+import os
+
+spec = importlib.util.spec_from_file_location(
+    "oma_ocr", os.path.join(os.environ["REPO_DIR"], "lib", "oma-use-ocr.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def word(text, x, y, w=40, h=20, line=1, conf=95.0):
+    return {"text": text, "norm": mod.normalize(text), "conf": conf, "block": 1, "par": 1,
+            "line": line, "word": 0, "box": [x, y, w, h], "cx": x + w // 2, "cy": y + h // 2}
+
+
+words = [word("Recent", 10, 100), word("Captures", 60, 100),
+         word("Save", 10, 200, line=2), word("As", 60, 200, line=2)]
+
+m = mod.find_matches(words, "save")
+assert m and m[0]["match_type"] == "word", m
+assert (m[0]["cx"], m[0]["cy"]) == (30, 210), m
+
+m = mod.find_matches(words, "recent captures")
+assert m and m[0]["match_type"] == "phrase", m
+assert (m[0]["cx"], m[0]["cy"]) == (55, 110), m
+
+m = mod.find_matches(words, "captur")
+assert m and m[0]["match_type"] == "substring", m
+
+assert not mod.find_matches(words, "nothing here")
+assert mod.normalize("Save  As!") == "save as"
+assert mod.normalize("") == ""
+
+lines = mod.group_lines(words)
+assert len(lines) == 2, lines
+assert lines[0]["text"] == "Recent Captures", lines[0]
+
+print("ocr-unit-ok")
+PYEOF
+(( ++PASS ))
+
+if command -v tesseract >/dev/null 2>&1 && command -v magick >/dev/null 2>&1; then
+  OCR_FONT=$(magick -list font 2>/dev/null | grep -i 'Font:' | sed 's/^ *Font: //' | sed -n '1p' || true)
+  if [[ -n $OCR_FONT ]]; then
+    magick -size 400x200 xc:white -font "$OCR_FONT" -pointsize 40 -fill black -annotate +20+90 "Oma Target" "$TMP/ocr-e2e.png"
+    ocr_res=$(python3 "$REPO_DIR/lib/oma-use-ocr.py" find --image "$TMP/ocr-e2e.png" --query "Target" --json)
+    ocr_cnt=$(jq '.matches | length' <<<"$ocr_res")
+    [[ "$ocr_cnt" -ge 1 ]] || { echo "FAIL: OCR end-to-end found no match" >&2; exit 1; }
+    ocr_cx=$(jq -r '.matches[0].cx' <<<"$ocr_res")
+    [[ "$ocr_cx" -gt 0 ]] || { echo "FAIL: OCR end-to-end match has no x centre" >&2; exit 1; }
+    (( ++PASS ))
+  fi
+fi
+
 echo "ALL TESTS PASSED ($PASS assertions)"
