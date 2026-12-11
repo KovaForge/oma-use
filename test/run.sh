@@ -364,4 +364,72 @@ if command -v tesseract >/dev/null 2>&1 && command -v magick >/dev/null 2>&1; th
   fi
 fi
 
+echo "=== 8. FORK PATCH: 3 — headless Hyprland backend & isolated portal ==="
+bash -n "$REPO_DIR/lib/oma-use-bg-hyprland.sh"
+(( ++PASS ))
+
+# FORK PATCH: 3 — the installer ships the Hyprland backend helper.
+FAKE_HOME_HYPR="$TMP/home-hypr"
+HOME="$FAKE_HOME_HYPR" "$REPO_DIR/install.sh" >/dev/null
+[[ -r "$FAKE_HOME_HYPR/.local/lib/oma-use/oma-use-bg-hyprland.sh" ]] || { echo "FAIL: Hyprland backend helper not installed" >&2; exit 1; }
+(( ++PASS ))
+
+# FORK PATCH: 3 — the compositor option is validated and --portal needs Hyprland.
+if "$REPO_DIR/bin/oma-use-bg" start --compositor bogus >/dev/null 2>&1; then
+  echo "FAIL: an invalid --compositor was accepted" >&2; exit 1
+fi
+(( ++PASS ))
+comp_err=$("$REPO_DIR/bin/oma-use-bg" start --compositor bogus 2>&1 || true)
+[[ "$comp_err" == *"Invalid --compositor"* ]] || { echo "FAIL: no error message for an invalid compositor" >&2; exit 1; }
+(( ++PASS ))
+if "$REPO_DIR/bin/oma-use-bg" start --portal >/dev/null 2>&1; then
+  echo "FAIL: --portal was accepted without --compositor hyprland" >&2; exit 1
+fi
+(( ++PASS ))
+portal_err=$("$REPO_DIR/bin/oma-use-bg" start --portal 2>&1 || true)
+[[ "$portal_err" == *"--portal is only supported"* ]] || { echo "FAIL: --portal is not rejected for the sway backend" >&2; exit 1; }
+(( ++PASS ))
+"$REPO_DIR/bin/oma-use-bg" start --help 2>&1 | grep -q -- '--compositor' || { echo "FAIL: start --help does not document --compositor" >&2; exit 1; }
+(( ++PASS ))
+
+# FORK PATCH: 3 — the isolated config disables the physical outputs and creates the headless one.
+HYPR_CFG="$TMP/hyprland.lua"
+# shellcheck source=/dev/null
+source "$REPO_DIR/lib/oma-use-bg-hyprland.sh"
+hypr_bg_write_config "$HYPR_CFG" 1920 1080 OMA-1 "eDP-1 HDMI-A-1"
+grep -q 'output = "eDP-1", disabled = true' "$HYPR_CFG" || { echo "FAIL: physical output not disabled in the isolated config" >&2; exit 1; }
+(( ++PASS ))
+grep -q 'output = "OMA-1", mode = "1920x1080@60", position = "0x0,0x0", scale = 1' "$HYPR_CFG" || { echo "FAIL: headless output rule missing from the isolated config" >&2; exit 1; }
+(( ++PASS ))
+assert_eq "hypr.default-output" "$HYPR_BG_DEFAULT_OUTPUT" "OMA-1"
+
+# FORK PATCH: 3 — the Hyprland window list has the same shape as the sway one.
+BG_RT_DIR="$TMP" BG_HYPRLAND_SIGNATURE="test-signature"
+wjson=$(hypr_bg_windows_json)
+assert_eq "hypr.windows.count" "$(jq 'length' <<<"$wjson")" "3"
+assert_eq "hypr.windows.id" "$(jq -r '.[0].id' <<<"$wjson")" "0x1111"
+assert_eq "hypr.windows.app_id" "$(jq -r '.[0].app_id' <<<"$wjson")" "brave"
+assert_eq "hypr.windows.rect" "$(jq -r '.[0].rect | join(" ")' <<<"$wjson")" "0 0 800 1400"
+assert_eq "hypr.dims.fallback" "$(BG_OUTPUT_NAME=NOPE hypr_bg_dims)" "1920 1080"
+
+# FORK PATCH: 3 — the accessibility helper knows the Hyprland window source.
+python3 "$REPO_DIR/lib/oma-use-a11y.py" tree --help 2>&1 | grep -q -- '--compositor' || { echo "FAIL: a11y helper has no --compositor flag" >&2; exit 1; }
+(( ++PASS ))
+REPO_DIR="$REPO_DIR" python3 - <<'PYEOF'
+import importlib.util
+import os
+
+spec = importlib.util.spec_from_file_location(
+    "oma_a11y", os.path.join(os.environ["REPO_DIR"], "lib", "oma-use-a11y.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert hasattr(mod, "get_hyprland_windows"), "no Hyprland window source"
+os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+assert mod.get_hyprland_windows() == [], "no instance signature must yield no windows"
+assert mod.collect_tree.__defaults__[-1] == "sway", "sway must stay the default compositor"
+print("a11y-hyprland-ok")
+PYEOF
+(( ++PASS ))
+
 echo "ALL TESTS PASSED ($PASS assertions)"

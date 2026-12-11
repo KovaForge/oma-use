@@ -66,6 +66,8 @@ install -m 0755 "$SRC_DIR/lib/oma-use-bg-pointer.py" "$LIB_DIR/oma-use-bg-pointe
 install -m 0755 "$SRC_DIR/lib/oma-use-a11y.py" "$LIB_DIR/oma-use-a11y.py"
 # FORK PATCH: 2 — new OCR helper (finds on-screen text and its coordinates).
 install -m 0755 "$SRC_DIR/lib/oma-use-ocr.py" "$LIB_DIR/oma-use-ocr.py"
+# FORK PATCH: 3 — headless Hyprland backend helper (sourced by oma-use-bg).
+install -m 0644 "$SRC_DIR/lib/oma-use-bg-hyprland.sh" "$LIB_DIR/oma-use-bg-hyprland.sh"
 
 # Wire the agent skill into any installed coding-agent harness skill directories.
 # FORK PATCH: 1 — opt-in only.

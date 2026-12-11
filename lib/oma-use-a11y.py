@@ -127,6 +127,42 @@ def get_sway_windows(swaysock: str | None) -> list[dict]:
     return wins
 
 
+# FORK PATCH: 3 — window list of the isolated headless Hyprland instance.
+def get_hyprland_windows() -> list[dict]:
+    """List the windows of the hidden Hyprland instance (same shape as the sway one)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if not sig:
+        return []
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env={**os.environ, "HYPRLAND_INSTANCE_SIGNATURE": sig},
+        )
+        clients = json.loads(out)
+    except Exception:
+        return []
+
+    wins = []
+    for c in clients:
+        at = c.get("at") or [0, 0]
+        size = c.get("size") or [0, 0]
+        try:
+            rect = [int(at[0]), int(at[1]), int(size[0]), int(size[1])]
+        except Exception:
+            rect = [0, 0, 0, 0]
+        wins.append({
+            "id": c.get("address"),
+            "pid": c.get("pid") or 0,
+            "app_id": c.get("class") or "",
+            "title": c.get("title") or "",
+            "focused": bool(c.get("focused")),
+            "rect": rect,
+        })
+    return wins
+
+
 def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int, wins: list[dict]) -> dict | None:
     if not wins:
         return None
@@ -169,9 +205,10 @@ def _load_atspi():
         raise RuntimeError(f"AT-SPI2 Python bindings unavailable: {exc}")
 
 
-def collect_tree(window_query: str = "", include_all: bool = False, swaysock: str | None = None, limit: int = 120) -> list[dict]:
+def collect_tree(window_query: str = "", include_all: bool = False, swaysock: str | None = None, limit: int = 120, compositor: str = "sway") -> list[dict]:
     Atspi = _load_atspi()
-    wins = get_sway_windows(swaysock)
+    # FORK PATCH: 3 — the hidden display may run on sway or Hyprland.
+    wins = get_hyprland_windows() if compositor == "hyprland" else get_sway_windows(swaysock)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -285,10 +322,11 @@ def collect_tree(window_query: str = "", include_all: bool = False, swaysock: st
     return items
 
 
-def collect_text(window_query: str = "", swaysock: str | None = None, limit: int = 200) -> list[dict]:
+def collect_text(window_query: str = "", swaysock: str | None = None, limit: int = 200, compositor: str = "sway") -> list[dict]:
     """Read visible text directly from AT-SPI2 without taking screenshots."""
     Atspi = _load_atspi()
-    wins = get_sway_windows(swaysock)
+    # FORK PATCH: 3 — the hidden display may run on sway or Hyprland.
+    wins = get_hyprland_windows() if compositor == "hyprland" else get_sway_windows(swaysock)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -578,6 +616,8 @@ def main():
     p_tree.add_argument("--all", action="store_true")
     p_tree.add_argument("--json", action="store_true")
     p_tree.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
+    # FORK PATCH: 3 — window source of the hidden display.
+    p_tree.add_argument("--compositor", choices=["sway", "hyprland"], default="sway")
     p_tree.add_argument("--save-refs", default="")
     p_tree.add_argument("--limit", type=int, default=120)
 
@@ -585,6 +625,7 @@ def main():
     p_read.add_argument("--window", default="")
     p_read.add_argument("--json", action="store_true")
     p_read.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
+    p_read.add_argument("--compositor", choices=["sway", "hyprland"], default="sway")
     p_read.add_argument("--limit", type=int, default=200)
     p_read.add_argument("--ocr-image", default="")
 
@@ -595,6 +636,7 @@ def main():
     p_wait.add_argument("--timeout", type=float, default=10.0)
     p_wait.add_argument("--interval", type=float, default=0.15)
     p_wait.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
+    p_wait.add_argument("--compositor", choices=["sway", "hyprland"], default="sway")
     p_wait.add_argument("--save-refs", default="")
 
     p_res = sub.add_parser("resolve")
@@ -604,6 +646,7 @@ def main():
     p_res.add_argument("--role", default="")
     p_res.add_argument("--window", default="")
     p_res.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
+    p_res.add_argument("--compositor", choices=["sway", "hyprland"], default="sway")
     p_res.add_argument("--fresh", action="store_true")
 
     p_ann = sub.add_parser("annotate")
@@ -616,7 +659,7 @@ def main():
     args = ap.parse_args()
 
     if args.cmd == "tree":
-        items = collect_tree(args.window, args.all, args.swaysock, args.limit)
+        items = collect_tree(args.window, args.all, args.swaysock, args.limit, args.compositor)
         if args.save_refs:
             os.makedirs(os.path.dirname(args.save_refs), exist_ok=True)
             with open(args.save_refs, "w") as f:
@@ -628,7 +671,7 @@ def main():
         return
 
     if args.cmd == "read":
-        chunks = collect_text(args.window, args.swaysock, args.limit)
+        chunks = collect_text(args.window, args.swaysock, args.limit, args.compositor)
         source = "at-spi2"
         if not chunks and args.ocr_image and os.path.isfile(args.ocr_image):
             ocr_txt = ocr_image(args.ocr_image)
@@ -655,7 +698,7 @@ def main():
         deadline = time.monotonic() + max(0.2, args.timeout)
         while True:
             try:
-                items = collect_tree(args.window, False, args.swaysock, 160)
+                items = collect_tree(args.window, False, args.swaysock, 160, args.compositor)
                 hit = find_target(items, None, args.name, args.role)
                 if hit:
                     if args.save_refs:
@@ -676,7 +719,7 @@ def main():
             with open(args.refs_file) as f:
                 items = json.load(f)
         if items is None:
-            items = collect_tree(args.window, False, args.swaysock, 160)
+            items = collect_tree(args.window, False, args.swaysock, 160, args.compositor)
             if args.refs_file:
                 os.makedirs(os.path.dirname(args.refs_file), exist_ok=True)
                 with open(args.refs_file, "w") as f:

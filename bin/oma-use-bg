@@ -50,6 +50,27 @@ for candidate in \
   fi
 done
 
+# FORK PATCH: 3 — optional headless Hyprland backend (upstream only knew sway).
+HYPRLAND_HELPER=""
+for candidate in \
+  "$OMA_USE_BIN_DIR/../lib/oma-use-bg-hyprland.sh" \
+  "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-bg-hyprland.sh" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/oma-use/oma-use-bg-hyprland.sh"; do
+  if [[ -r $candidate ]]; then
+    HYPRLAND_HELPER="$candidate"
+    break
+  fi
+done
+# The helper is only needed for the optional Hyprland backend; a sway-only
+# installation keeps working even when it is missing.
+if [[ -n $HYPRLAND_HELPER ]]; then
+  # shellcheck source=/dev/null
+  source "$HYPRLAND_HELPER"
+fi
+
+# Compositor of the hidden display: "sway" (upstream default) or "hyprland".
+BG_COMPOSITOR="${OMA_USE_BG_COMPOSITOR:-sway}"
+
 # Optional --session <name> / -S <name> (anywhere before `--`) or OMA_USE_BG_SESSION
 BG_SESSION="${OMA_USE_BG_SESSION:-default}"
 _bg_args=()
@@ -94,7 +115,12 @@ Usage:
   oma-use bg [--session NAME] <command> [args...]
 
 Lifecycle & Parallel Sessions:
-  start [--size WxH] [--json]       Start isolated headless compositor (default 1920x1080)
+  start [--size WxH] [--compositor sway|hyprland] [--portal] [--output NAME] [--json]
+                                    Start isolated headless compositor (default 1920x1080).
+                                    --compositor hyprland runs an isolated headless Hyprland
+                                    (own namespace, own D-Bus, own headless output).
+                                    --portal additionally starts xdg-desktop-portal inside
+                                    that isolated session (Hyprland backend only).
   stop                              Stop hidden display and clean up its sockets/processes
   status [--json]                   Show UP/DOWN, resolution, sockets, and open windows
   sessions [--json]                 List all active hidden desktop sessions
@@ -151,6 +177,11 @@ bg_is_up() {
   [[ -r $BG_ENV_FILE ]] || return 1
   # shellcheck disable=SC1090
   source "$BG_ENV_FILE"
+  # FORK PATCH: 3 — the hidden display may run on sway (default) or Hyprland.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_is_up
+    return $?
+  fi
   [[ -n ${BG_SWAYSOCK:-} && -S ${BG_SWAYSOCK} ]] || return 1
   SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_outputs >/dev/null 2>&1
 }
@@ -165,24 +196,79 @@ load_bg_env() {
 }
 
 bg_dims() {
+  # FORK PATCH: 3 — Hyprland reports the size of the hidden headless output.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_dims
+    return 0
+  fi
   local d
   d=$(SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_outputs | jq -r '.[0].current_mode | "\(.width) \(.height)"')
   echo "${d:-1920 1080}"
 }
 
 cmd_start() {
-  local size="1920x1080" json=false
+  local size="1920x1080" json=false compositor="$BG_COMPOSITOR" portal=false output=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --size)   size="${2:-1920x1080}"; shift 2 ;;
       --size=*) size="${1#*=}"; shift ;;
+      # FORK PATCH: 3 — optional Hyprland backend (default stays sway).
+      --compositor)   compositor="${2:-sway}"; shift 2 ;;
+      --compositor=*) compositor="${1#*=}"; shift ;;
+      --portal)       portal=true; shift ;;
+      --output)       output="${2:-}"; shift 2 ;;
+      --output=*)     output="${1#*=}"; shift ;;
       -j|--json) json=true; shift ;;
-      -h|--help) echo "Usage: oma-use bg start [--size WxH] [--json]" >&2; exit 0 ;;
+      -h|--help) echo "Usage: oma-use bg start [--size WxH] [--compositor sway|hyprland] [--portal] [--output NAME] [--json]" >&2; exit 0 ;;
       *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
   done
   [[ $size =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "Invalid --size: $size (expected WxH)" >&2; exit 1; }
   local width="${BASH_REMATCH[1]}" height="${BASH_REMATCH[2]}"
+  # FORK PATCH: 3 — compositor selection.
+  case "$compositor" in
+    sway|hyprland) ;;
+    *) echo "Invalid --compositor: $compositor (expected sway or hyprland)" >&2; exit 1 ;;
+  esac
+  if [[ $portal == true && $compositor != "hyprland" ]]; then
+    echo "oma-use bg: --portal is only supported together with --compositor hyprland" >&2
+    exit 1
+  fi
+  [[ -z $output || $output =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid --output: $output" >&2; exit 1; }
+
+  if bg_is_up; then
+    # shellcheck disable=SC1090
+    source "$BG_ENV_FILE"
+    local running="${BG_COMPOSITOR:-sway}"
+    if [[ $running != "$compositor" ]]; then
+      echo "oma-use bg: switching the hidden display from $running to $compositor" >&2
+      cmd_stop >/dev/null 2>&1 || true
+    else
+      # Resize existing output if requested
+      if [[ $running == "hyprland" ]]; then
+        # FORK PATCH: 3 — resize the hidden Hyprland output.
+        hypr_bg_hyprctl eval "hl.monitor({ output = \"${BG_OUTPUT_NAME:-$HYPR_BG_DEFAULT_OUTPUT}\", mode = \"${width}x${height}@60\", position = \"0x0,0x0\", scale = 1 })" >/dev/null 2>&1 || true
+      else
+        SWAYSOCK="$BG_SWAYSOCK" swaymsg "output HEADLESS-1 resolution ${width}x${height}@60Hz" >/dev/null 2>&1 || true
+      fi
+      if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
+      return 0
+    fi
+  fi
+
+  # FORK PATCH: 3 — headless Hyprland backend.
+  if [[ $compositor == "hyprland" ]]; then
+    if [[ -z ${HYPRLAND_HELPER:-} || ! -r $HYPRLAND_HELPER ]]; then
+      echo "oma-use bg: missing oma-use-bg-hyprland.sh (reinstall oma-use)" >&2
+      exit 1
+    fi
+    [[ -n $output ]] || output="$HYPR_BG_DEFAULT_OUTPUT"
+    export BG_COMPOSITOR=hyprland
+    export BG_OUTPUT_NAME="$output"
+    hypr_bg_start "$width" "$height" "$output" "$portal" || exit 1
+    if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
+    return 0
+  fi
 
   command -v sway >/dev/null 2>&1 || {
     echo "oma-use bg: 'sway' is required for the isolated headless display." >&2
@@ -190,17 +276,12 @@ cmd_start() {
     exit 1
   }
 
-  if bg_is_up; then
-    # Resize existing output if requested
-    # shellcheck disable=SC1090
-    source "$BG_ENV_FILE"
-    SWAYSOCK="$BG_SWAYSOCK" swaymsg "output HEADLESS-1 resolution ${width}x${height}@60Hz" >/dev/null 2>&1 || true
-    if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
-    return 0
-  fi
-
-  systemctl --user stop "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT" 2>/dev/null || true
-  systemctl --user reset-failed "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT" 2>/dev/null || true
+  # FORK PATCH: 3 — stop each unit on its own (one missing unit aborted the batch).
+  local u
+  for u in "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT"; do
+    systemctl --user stop "$u" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$u" >/dev/null 2>&1 || true
+  done
 
   mkdir -p "$BG_STATE_DIR/logs" "$BG_RT_DIR" "$BG_CHROME_PROFILE"
   chmod 700 "$BG_RT_DIR"
@@ -333,18 +414,54 @@ EOF
 }
 
 cmd_stop() {
-  systemctl --user stop "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT" 2>/dev/null || true
-  systemctl --user reset-failed "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT" 2>/dev/null || true
+  # FORK PATCH: 3 — remember the isolated instance before its env file disappears.
+  local hypr_cfg="$BG_STATE_DIR/hyprland.lua" boot="$BG_STATE_DIR/hypr-boot.sh"
+  local env_rt=""
+  if [[ -r $BG_ENV_FILE ]]; then
+    env_rt=$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${BG_RT_DIR:-}"' _ "$BG_ENV_FILE")
+  fi
+  # FORK PATCH: 3 — stop every unit on its own: "systemctl stop a b c" aborts the
+  # whole operation when one unit is not loaded (that left sway running).
+  local u
+  for u in "$BG_PEEK_UNIT" "$BG_REC_UNIT" "$BG_POINTER_UNIT" "$BG_UNIT"; do
+    systemctl --user stop "$u" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$u" >/dev/null 2>&1 || true
+  done
+  # FORK PATCH: 3 — also stop the apps that were launched inside the hidden display.
+  local app_units
+  app_units=$(systemctl --user list-units --all --no-legend --plain "${BG_UNIT%.service}-app-*.service" 2>/dev/null | awk '{print $1}')
+  for u in $app_units; do
+    systemctl --user stop "$u" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$u" >/dev/null 2>&1 || true
+  done
+  # FORK PATCH: 3 — make sure no isolated Hyprland/portal process survives the stop.
+  if [[ -f $hypr_cfg ]]; then
+    pkill -f -- "$hypr_cfg" 2>/dev/null || true
+    sleep 0.3
+    pkill -9 -f -- "$hypr_cfg" 2>/dev/null || true
+  fi
+  if [[ -f $boot ]]; then
+    pkill -f -- "$boot" 2>/dev/null || true
+  fi
   rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
+  # FORK PATCH: 3 — Hyprland keeps its IPC directory in the runtime dir.
+  rm -rf "$BG_RT_DIR"/hypr 2>/dev/null || true
   if command -v fusermount3 >/dev/null 2>&1; then
     fusermount3 -uz "$BG_RT_DIR/doc" 2>/dev/null || true
     fusermount3 -uz "$BG_RT_DIR/gvfs" 2>/dev/null || true
   fi
   rm -rf "$BG_RT_DIR" 2>/dev/null || true
+  # FORK PATCH: 3 — the Hyprland backend uses its own short runtime directory.
+  [[ -n $env_rt && $env_rt != "$BG_RT_DIR" ]] && rm -rf "$env_rt" 2>/dev/null || true
   echo "stopped"
 }
 
 bg_windows_json() {
+  # FORK PATCH: 3 — Hyprland window list (same JSON shape as the sway one).
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_windows_json
+    return 0
+  fi
   SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_tree | jq '
     [recurse(.nodes[]?, .floating_nodes[]?)
      | select(.pid != null and .pid > 0)
@@ -377,6 +494,11 @@ cmd_status() {
   read -r w h < <(bg_dims)
   wins=$(bg_windows_json)
   systemctl --user is-active --quiet "$BG_REC_UNIT" 2>/dev/null && rec=true
+  # FORK PATCH: 3 — the optional isolated portal of the Hyprland backend.
+  local portal="no"
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && hypr_bg_portal_running; then
+    portal="yes"
+  fi
 
   if [[ $json == true ]]; then
     jq -n \
@@ -384,21 +506,28 @@ cmd_status() {
       --arg wayland "$BG_WAYLAND_DISPLAY" \
       --arg display "${BG_DISPLAY:-}" \
       --arg renderer "${BG_RENDERER:-gles2}" \
+      --arg compositor "${BG_COMPOSITOR:-sway}" \
+      --arg portal "$portal" \
       --argjson width "$w" \
       --argjson height "$h" \
       --argjson recording "$rec" \
       --argjson windows "$wins" \
-      '{up: true, width: $width, height: $height, renderer: $renderer, waylandDisplay: $wayland, xDisplay: $display, runtimeDir: $rt, recording: $recording, windows: $windows}'
+      '{up: true, compositor: $compositor, portal: $portal, width: $width, height: $height, renderer: $renderer, waylandDisplay: $wayland, xDisplay: $display, runtimeDir: $rt, recording: $recording, windows: $windows}'
   else
     local cnt
     cnt=$(jq 'length' <<<"$wins")
-    printf 'UP  %sx%s  renderer:%s  wayland:%s  windows:%s  recording:%s\n' \
-      "$w" "$h" "${BG_RENDERER:-gles2}" "$BG_WAYLAND_DISPLAY" "$cnt" "$rec"
+    printf 'UP  %sx%s  compositor:%s  portal:%s  renderer:%s  wayland:%s  windows:%s  recording:%s\n' \
+      "$w" "$h" "${BG_COMPOSITOR:-sway}" "$portal" "${BG_RENDERER:-gles2}" "$BG_WAYLAND_DISPLAY" "$cnt" "$rec"
   fi
 }
 
 cmd_env() {
   load_bg_env
+  # FORK PATCH: 3 — Hyprland exports its own instance signature.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_env_exports
+    return 0
+  fi
   printf 'export XDG_RUNTIME_DIR=%q\n' "$BG_RT_DIR"
   printf 'export WAYLAND_DISPLAY=%q\n' "$BG_WAYLAND_DISPLAY"
   printf 'export SWAYSOCK=%q\n' "$BG_SWAYSOCK"
@@ -520,6 +649,9 @@ cmd_run() {
   local sess_tag="bg"
   [[ $BG_SESSION != "default" ]] && sess_tag="bg-${BG_SESSION}"
   unit="oma-use-${sess_tag}-app-$(date +%s%N | tail -c 8).service"
+  # FORK PATCH: 3 — apps inside the hidden Hyprland talk to the hidden instance.
+  local hypr_sig=""
+  [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && hypr_sig="${BG_HYPRLAND_SIGNATURE:-}"
   local env_args=(
     --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR"
     --setenv=WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY"
@@ -527,7 +659,7 @@ cmd_run() {
     --setenv=GDK_BACKEND=wayland
     --setenv=QT_QPA_PLATFORM=wayland
     --setenv=MOZ_ENABLE_WAYLAND=1
-    --setenv=HYPRLAND_INSTANCE_SIGNATURE=""
+    --setenv=HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig"
   )
   [[ -n ${BG_DISPLAY:-} ]] && env_args+=(--setenv=DISPLAY="$BG_DISPLAY")
   [[ -n ${BG_DBUS_ADDRESS:-} ]] && env_args+=(--setenv=DBUS_SESSION_BUS_ADDRESS="$BG_DBUS_ADDRESS")
@@ -584,6 +716,11 @@ cmd_run() {
 
 resolve_bg_con_id() {
   local q="$1"
+  # FORK PATCH: 3 — Hyprland window ids are addresses (0x…), not sway con_ids.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" && $q =~ ^0x[0-9a-fA-F]+$ ]]; then
+    printf '%s' "$q"
+    return 0
+  fi
   if [[ $q =~ ^[0-9]+$ ]]; then
     printf '%s' "$q"
     return 0
@@ -601,6 +738,11 @@ cmd_focus() {
   [[ -n ${1:-} ]] || { echo "Usage: oma-use bg focus <id|query>" >&2; exit 1; }
   local cid
   cid=$(resolve_bg_con_id "$1")
+  # FORK PATCH: 3 — Hyprland focuses through its Lua dispatcher.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_focus_addr "$cid"
+    return 0
+  fi
   SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] focus" >/dev/null
 }
 
@@ -609,19 +751,35 @@ cmd_close() {
   if [[ -n ${1:-} ]]; then
     local cid
     cid=$(resolve_bg_con_id "$1")
-    SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] kill" >/dev/null
+    # FORK PATCH: 3 — Hyprland closes through its Lua dispatcher.
+    if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+      hypr_bg_close_addr "$cid"
+    else
+      SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] kill" >/dev/null
+    fi
   else
-    SWAYSOCK="$BG_SWAYSOCK" swaymsg "kill" >/dev/null
+    if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+      local act
+      act=$(hypr_bg_hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty')
+      [[ -n $act ]] && hypr_bg_close_addr "$act"
+    else
+      SWAYSOCK="$BG_SWAYSOCK" swaymsg "kill" >/dev/null
+    fi
   fi
 }
 
 cmd_clean() {
   load_bg_env
-  local ids
-  ids=$(bg_windows_json | jq -r '.[].id')
-  for cid in $ids; do
-    SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] kill" >/dev/null 2>&1 || true
-  done
+  # FORK PATCH: 3 — Hyprland closes every window of the hidden display.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    hypr_bg_clean
+  else
+    local ids
+    ids=$(bg_windows_json | jq -r '.[].id')
+    for cid in $ids; do
+      SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] kill" >/dev/null 2>&1 || true
+    done
+  fi
   local i count
   for i in $(seq 1 40); do
     count=$(bg_windows_json | jq 'length')
@@ -768,10 +926,65 @@ cmd_batch() {
   SWAYSOCK="$BG_SWAYSOCK" swaymsg "$joined" >/dev/null
 }
 
+# FORK PATCH: 3 — Hyprland has no sway IPC; map the ops Hyprland can do.
+bg_hypr_active_addr() {
+  hypr_bg_hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty'
+}
+
+bg_hypr_single_op() {
+  local op="$1"; shift
+  local target="" action="toggle" addr="" a
+  case "$op" in
+    float|fullscreen)
+      for a in "$@"; do
+        case "$a" in
+          on|off|toggle) action="$a" ;;
+          *) target="$a" ;;
+        esac
+      done
+      if [[ -z $target ]]; then
+        addr=$(bg_hypr_active_addr)
+      else
+        addr=$(resolve_bg_con_id "$target")
+      fi
+      [[ -n $addr ]] || { echo "oma-use bg: no window found for '$op'" >&2; return 1; }
+      if [[ $op == "float" ]]; then
+        hypr_bg_float_addr "$action" "$addr"
+      else
+        hypr_bg_fullscreen_addr "$action" "$addr"
+      fi
+      ;;
+    move)
+      local dir="${1:-}"
+      case "$dir" in
+        l|left) dir=left ;; r|right) dir=right ;; u|up) dir=up ;; d|down) dir=down ;;
+        *) echo "oma-use bg: usage: oma-use bg move <l|r|u|d> [id|query]" >&2; return 1 ;;
+      esac
+      if [[ -n ${2:-} ]]; then
+        addr=$(resolve_bg_con_id "$2")
+      else
+        addr=$(bg_hypr_active_addr)
+      fi
+      [[ -n $addr ]] || { echo "oma-use bg: no window found for 'move'" >&2; return 1; }
+      hypr_bg_dispatch "hl.dsp.window.move({ window = \\"address:$addr\\", direction = \\"$dir\\" })" >/dev/null 2>&1
+      ;;
+    *)
+      echo "oma-use bg: '$op' is a sway-only operation (not available with --compositor hyprland)" >&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 cmd_single_op() {
   load_bg_env
   local op_name="$1"
   shift
+  # FORK PATCH: 3 — Hyprland backend.
+  if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+    bg_hypr_single_op "$op_name" "$@"
+    exit $?
+  fi
   local frag
   frag=$(bg_compile_op "$op_name $*") || exit 1
   [[ -n $frag ]] || exit 0
@@ -797,6 +1010,7 @@ bg_run_a11y() {
   XDG_RUNTIME_DIR="$BG_RT_DIR" \
   WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
   SWAYSOCK="$BG_SWAYSOCK" \
+  HYPRLAND_INSTANCE_SIGNATURE="${BG_HYPRLAND_SIGNATURE:-}" \
   DBUS_SESSION_BUS_ADDRESS="${BG_DBUS_ADDRESS:-}" \
   AT_SPI_BUS_ADDRESS="$BG_ATSPI_ADDRESS" \
     python3 "$A11Y_HELPER" "$@"
@@ -823,7 +1037,7 @@ bg_ocr_json() {
   img=$(mktemp --suffix=.png -p "${TMPDIR:-/tmp}" oma-bg-ocr-XXXXXX)
   if [[ -n $win_q ]]; then
     cid=$(resolve_bg_con_id "$win_q")
-    geom=$(bg_windows_json | jq -r --argjson id "$cid" '.[] | select(.id == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
+    geom=$(bg_windows_json | jq -r --arg id "$cid" '.[] | select((.id | tostring) == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
   fi
   bg_capture_png "$img" "$geom"
   local out
@@ -849,6 +1063,8 @@ cmd_tree() {
     esac
   done
   local args=(tree --swaysock "$BG_SWAYSOCK" --save-refs "$BG_REFS_FILE" --limit "$limit")
+  # FORK PATCH: 3 — the window list comes from Hyprland in hyprland mode.
+  [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && args+=(--compositor hyprland)
   [[ -n $win_q ]] && args+=(--window "$win_q")
   [[ $all == true ]] && args+=(--all)
   [[ $json == true ]] && args+=(--json)
@@ -920,6 +1136,7 @@ cmd_click() {
 
   if [[ -n $ref || -n $name || -n $role ]]; then
     local rargs=(resolve --refs-file "$BG_REFS_FILE" --swaysock "$BG_SWAYSOCK")
+    [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && rargs+=(--compositor hyprland)
     [[ -n $ref ]] && rargs+=(--ref "$ref")
     [[ -n $name ]] && rargs+=(--name "$name")
     [[ -n $role ]] && rargs+=(--role "$role")
@@ -1100,15 +1317,16 @@ cmd_shot() {
   if [[ -n $win_q ]]; then
     local cid geom
     cid=$(resolve_bg_con_id "$win_q")
-    geom=$(bg_windows_json | jq -r --argjson id "$cid" '.[] | select(.id == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
+    geom=$(bg_windows_json | jq -r --arg id "$cid" '.[] | select((.id | tostring) == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
     XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -g "$geom" "$out"
   else
-    XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -o HEADLESS-1 "$out"
+    XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -o "${BG_OUTPUT_NAME:-HEADLESS-1}" "$out"
   fi
 
   local som_refs="[]"
   if [[ $som == true ]]; then
     local targs=(tree --swaysock "$BG_SWAYSOCK" --save-refs "$BG_REFS_FILE" --json)
+    [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && targs+=(--compositor hyprland)
     [[ -n $win_q ]] && targs+=(--window "$win_q")
     som_refs=$(bg_run_a11y "${targs[@]}")
   fi
@@ -1170,7 +1388,7 @@ cmd_record() {
         --property=TimeoutStopSec=10 \
         --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR" \
         --setenv=WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
-        -- wf-recorder -o HEADLESS-1 -f "$out"
+        -- wf-recorder -o "${BG_OUTPUT_NAME:-HEADLESS-1}" -f "$out"
       local i
       for (( i=0; i<25; i++ )); do
         systemctl --user is-active --quiet "$BG_REC_UNIT" 2>/dev/null && break
@@ -1244,10 +1462,20 @@ cmd_sessions() {
     sname="${pair%%:*}"
     ef="${pair#*:}"
     [[ -r $ef ]] || continue
+    # FORK PATCH: 3 — a session may run on sway (default) or on the headless Hyprland.
     local BG_SWAYSOCK="" BG_RENDERER="" BG_WAYLAND_DISPLAY=""
+    local BG_COMPOSITOR="sway" BG_HYPRLAND_SIGNATURE="" BG_OUTPUT_NAME="" BG_RT_DIR=""
     # shellcheck disable=SC1090
     source "$ef"
-    if [[ -n $BG_SWAYSOCK && -S $BG_SWAYSOCK ]] && SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_outputs >/dev/null 2>&1; then
+    if [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]]; then
+      if hypr_bg_is_up; then
+        local dims w h wins
+        dims=$(hypr_bg_dims)
+        read -r w h <<<"${dims:-1920 1080}"
+        wins=$(hypr_bg_windows_json | jq 'length')
+        rows+=("$(jq -n --arg session "$sname" --arg compositor "hyprland" --argjson width "$w" --argjson height "$h" --argjson windows "$wins" --arg renderer "${BG_RENDERER:-gles2}" '{session: $session, up: true, compositor: $compositor, width: $width, height: $height, windows: $windows, renderer: $renderer}')")
+      fi
+    elif [[ -n $BG_SWAYSOCK && -S $BG_SWAYSOCK ]] && SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_outputs >/dev/null 2>&1; then
       local dims w h wins
       dims=$(SWAYSOCK="$BG_SWAYSOCK" swaymsg -t get_outputs | jq -r '.[0].current_mode | "\(.width) \(.height)"')
       read -r w h <<<"${dims:-1920 1080}"
@@ -1293,13 +1521,14 @@ cmd_read() {
     if [[ -n $win_q ]]; then
       local cid geom
       cid=$(resolve_bg_con_id "$win_q")
-      geom=$(bg_windows_json | jq -r --argjson id "$cid" '.[] | select(.id == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
+      geom=$(bg_windows_json | jq -r --arg id "$cid" '.[] | select((.id | tostring) == $id) | "\(.rect[0]),\(.rect[1]) \(.rect[2])x\(.rect[3])"')
       XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -g "$geom" "$ocr_tmp"
     else
-      XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -o HEADLESS-1 "$ocr_tmp"
+      XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -o "${BG_OUTPUT_NAME:-HEADLESS-1}" "$ocr_tmp"
     fi
   fi
   local args=(read --swaysock "$BG_SWAYSOCK" --limit "$limit")
+  [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && args+=(--compositor hyprland)
   [[ -n $win_q ]] && args+=(--window "$win_q")
   [[ -n $ocr_tmp ]] && args+=(--ocr-image "$ocr_tmp")
   [[ $json == true ]] && args+=(--json)
@@ -1416,7 +1645,7 @@ cmd_wait() {
     deadline=$(( $(date +%s) + timeout ))
     tmpf=$(mktemp --suffix=.ppm -p "${TMPDIR:-/tmp}" oma-bg-idle-XXXXXX)
     while true; do
-      XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -t ppm -s 0.25 -o HEADLESS-1 "$tmpf" 2>/dev/null || true
+      XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -t ppm -s 0.25 -o "${BG_OUTPUT_NAME:-HEADLESS-1}" "$tmpf" 2>/dev/null || true
       cur=$(sha256sum "$tmpf" 2>/dev/null | awk '{print $1}')
       if [[ -n $prev && -n $cur && $cur == "$prev" ]]; then
         rm -f "$tmpf"
@@ -1435,6 +1664,7 @@ cmd_wait() {
 
   if [[ -n $name || -n $role ]]; then
     local args=(wait --swaysock "$BG_SWAYSOCK" --save-refs "$BG_REFS_FILE" --timeout "$timeout")
+    [[ ${BG_COMPOSITOR:-sway} == "hyprland" ]] && args+=(--compositor hyprland)
     [[ -n $name ]] && args+=(--name "$name")
     [[ -n $role ]] && args+=(--role "$role")
     [[ -n $win_q ]] && args+=(--window "$win_q")
@@ -1492,7 +1722,7 @@ cmd_peek() {
 #!/bin/bash
 set -euo pipefail
 XDG_RUNTIME_DIR=$(printf '%q' "$BG_RT_DIR") WAYLAND_DISPLAY=$(printf '%q' "$BG_WAYLAND_DISPLAY") \
-  wf-recorder -o HEADLESS-1 --muxer=matroska --codec=libx264 -p preset=ultrafast -p tune=zerolatency -f /dev/stdout 2>/dev/null | \
+  wf-recorder -o "${BG_OUTPUT_NAME:-HEADLESS-1}" --muxer=matroska --codec=libx264 -p preset=ultrafast -p tune=zerolatency -f /dev/stdout 2>/dev/null | \
   XDG_RUNTIME_DIR=$(printf '%q' "$live_rt") WAYLAND_DISPLAY=$(printf '%q' "$live_wd") \
   mpv --profile=low-latency --no-cache --untimed --osc=no --really-quiet \
     --autofit=${pw}x${ph} --title=$(printf '%q' "$title") -
@@ -1502,7 +1732,7 @@ PEEK
 #!/bin/bash
 set -euo pipefail
 XDG_RUNTIME_DIR=$(printf '%q' "$BG_RT_DIR") WAYLAND_DISPLAY=$(printf '%q' "$BG_WAYLAND_DISPLAY") \
-  wf-recorder -o HEADLESS-1 --muxer=matroska --codec=libx264 -p preset=ultrafast -p tune=zerolatency -f /dev/stdout 2>/dev/null | \
+  wf-recorder -o "${BG_OUTPUT_NAME:-HEADLESS-1}" --muxer=matroska --codec=libx264 -p preset=ultrafast -p tune=zerolatency -f /dev/stdout 2>/dev/null | \
   XDG_RUNTIME_DIR=$(printf '%q' "$live_rt") WAYLAND_DISPLAY=$(printf '%q' "$live_wd") \
   ffplay -loglevel quiet -fflags nobuffer -flags low_delay -framedrop \
     -x ${pw} -y ${ph} -window_title $(printf '%q' "$title") -

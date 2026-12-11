@@ -32,6 +32,8 @@ cd oma-use
 
 Installs into `~/.local/bin/`, `~/.local/lib/oma-use/`, and `~/.agents/skills/oma-use/` (auto-symlinking into Claude Code, Codex, Gemini/Antigravity, and OpenCode skill directories). Never modifies `/usr/share/omarchy`. Uninstall anytime with `./uninstall.sh`.
 
+> **FORK PATCH: 1** — in this fork the default install is **CLI + libraries only**. The agent skill and its harness symlinks are installed only with `./install.sh --install-skills` (`--no-skills` keeps the default).
+
 ## 1. Isolated Hidden Background Display (`oma-use bg`)
 
 Your agent gets its own seat — **your physical cursor never moves, your keyboard focus never shifts, your clipboard stays untouched, and browsers never hijack your open tabs**:
@@ -41,6 +43,11 @@ Your agent gets its own seat — **your physical cursor never moves, your keyboa
 oma-use bg start --size 1920x1080
 oma-use bg --session agent2 start --size 1280x720
 oma-use bg sessions
+
+# FORK PATCH: 3 — optional headless Hyprland backend (default stays sway).
+# Boots a second, isolated Hyprland (own namespace, own D-Bus, own headless output).
+oma-use bg start --compositor hyprland --size 1920x1080
+oma-use bg start --compositor hyprland --portal --size 1280x720  # + isolated xdg-desktop-portal
 
 # Launch any GUI app, TUI, or browser (Chromium/Firefox auto-get isolated profiles + AT-SPI2)
 oma-use bg run --wait -- foot -e btop
